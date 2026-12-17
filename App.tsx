@@ -8,6 +8,7 @@ import { getAtmosphericMessage, generateLayout, generateVictorySpeech, getFallin
 import { AuthForm } from './components/AuthForm';
 import { GameManual } from './components/GameManual';
 import { AdminPanel } from './components/AdminPanel';
+import { Game3DView } from './components/Game3DView';
 
 const ITEM_ICONS: Record<Types.ItemType, string> = {
   [Types.ItemType.FOOD]: '🍞',
@@ -170,7 +171,8 @@ const App: React.FC = () => {
   const [versionClickCount, setVersionClickCount] = useState(0);
   const [leaderboardData, setLeaderboardData] = useState<any[]>([]);
   const [loadingText, setLoadingText] = useState<string>("正在掉入无尽虚空...");
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const pitchRef = useRef<number>(0);
+  const [isPointerLocked, setIsPointerLocked] = useState(false);
   const keysRef = useRef<Record<string, boolean>>({});
   const lastTimeRef = useRef<number>(performance.now());
   const lastShotTimeRef = useRef<number>(0);
@@ -569,84 +571,117 @@ const App: React.FC = () => {
     });
   };
 
-  const handleInteraction = (clientX: number, clientY: number) => {
-    if (!gameState || gameState.isPaused || gameState.isGameOver) return;
-    const rect = canvasRef.current!.getBoundingClientRect();
-    const s = Constants.CELL_SIZE;
-    const ww = window.innerWidth, wh = window.innerHeight;
+  // Release pointer lock automatically when any modal/overlay is open
+  useEffect(() => {
+    const modalOpen =
+      showInventory ||
+      !gameState ||
+      gameState.isPaused ||
+      gameState.isGameOver ||
+      gameState.isVictory ||
+      !!gameState.activeChestId;
+    if (modalOpen && document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+  }, [showInventory, gameState?.isPaused, gameState?.isGameOver, gameState?.isVictory, gameState?.activeChestId]);
 
-    const clickX = (clientX - rect.left - ww / 2) / s + gameState.player.x;
-    const clickY = (clientY - rect.top - wh / 2) / s + gameState.player.y;
+  const handleLookDelta = useCallback((deltaYaw: number, deltaPitch: number) => {
+    setGameState(prev => {
+      if (!prev || prev.isPaused || prev.isGameOver || prev.isVictory || prev.activeChestId) return prev;
+      return { ...prev, player: { ...prev.player, dir: prev.player.dir + deltaYaw } };
+    });
+    pitchRef.current = Math.max(-Math.PI / 3, Math.min(Math.PI / 3, pitchRef.current + deltaPitch));
+  }, []);
 
-    // Determine active weapon
+  const handleFirstPersonAction = useCallback((interactOnly = false) => {
+    if (!gameState || gameState.isPaused || gameState.isGameOver || gameState.isVictory || gameState.activeChestId) return;
+
     const { player } = gameState;
-    const weapons = [player.inventory.find(i => i?.id === player.equippedLeftId), player.inventory.find(i => i?.id === player.equippedRightId)].filter(Boolean);
+    const fx = Math.cos(player.dir);
+    const fy = Math.sin(player.dir);
+    let newEntities = [...gameState.entities];
+
+    // 1. CHECK EXIT_GATE INTERACTION IN FRONT
+    const targetGate = newEntities.find(e => {
+      if (e.type !== Types.EntityType.EXIT_GATE) return false;
+      const dx = e.x - player.x;
+      const dy = e.y - player.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 2.0) return false;
+      const dot = (dx * fx + dy * fy) / Math.max(0.001, dist);
+      return dot > 0.72 || interactOnly;
+    });
+
+    if (targetGate) {
+      const keyCount = player.inventory.filter(i => i.type === Types.ItemType.KEY).length;
+      if (keyCount >= 2) {
+        setGameState(prev => {
+          if (!prev) return null;
+          let removedCount = 0;
+          const nextInv = prev.player.inventory.filter(i => {
+            if (i.type === Types.ItemType.KEY && removedCount < 2) {
+              removedCount++;
+              return false;
+            }
+            return true;
+          });
+          const nextEntities = prev.entities.filter(e => e.id !== targetGate.id);
+          return {
+            ...prev,
+            player: { ...prev.player, inventory: nextInv },
+            entities: nextEntities,
+            message: '出口已解锁！虚空在召唤...',
+            messageTimeout: 5
+          };
+        });
+      } else {
+        setGameState(prev => prev ? {
+          ...prev,
+          message: `此关口需要 2 把虚空钥匙才能开启。当前钥匙: ${keyCount}/2`,
+          messageTimeout: 5
+        } : null);
+      }
+      return;
+    }
+
+    // 2. CHECK CHEST INTERACTION IN FRONT
+    const targetChest = newEntities.find(e => {
+      if (e.type !== Types.EntityType.CHEST) return false;
+      const dx = e.x - player.x;
+      const dy = e.y - player.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 2.0) return false;
+      const dot = (dx * fx + dy * fy) / Math.max(0.001, dist);
+      return dot > 0.75 || (interactOnly && dist < 1.6);
+    });
+
+    if (targetChest) {
+      setGameState(prev => prev ? { ...prev, activeChestId: targetChest.id } : null);
+      if (targetChest.id === 'starter-chest') {
+        setGameState(prev => prev ? {
+          ...prev,
+          message: '提示：点击箱中物资拿取。注意匕首耐久度及生存状态，极致饥饿或脱水将损耗生命！',
+          messageTimeout: 8
+        } : null);
+      } else {
+        triggerAIEvent("我发现了一个补给箱，在这个地狱里，这代表着暂时的生存希望...");
+      }
+      return;
+    }
+
+    if (interactOnly) return;
+
+    // 3. WEAPON ATTACK
+    const weapons = [
+      player.inventory.find(i => i?.id === player.equippedLeftId),
+      player.inventory.find(i => i?.id === player.equippedRightId)
+    ].filter(Boolean);
     const gun = weapons.find(i => i?.type === Types.ItemType.GUN);
     const knife = weapons.find(i => i?.type === Types.ItemType.KNIFE);
 
     let attackMade = false;
-    let newEntities = [...gameState.entities];
-
-    // CHECK EXIT_GATE INTERACTION
-    const targetGate = newEntities.find(e => e.type === Types.EntityType.EXIT_GATE && Math.sqrt((e.x - clickX) ** 2 + (e.y - clickY) ** 2) < 0.8);
-    if (targetGate) {
-      const distToPlayer = Math.sqrt((targetGate.x - player.x) ** 2 + (targetGate.y - player.y) ** 2);
-      if (distToPlayer < 1.5) {
-        const keyCount = player.inventory.filter(i => i.type === Types.ItemType.KEY).length;
-        if (keyCount >= 2) {
-          setGameState(prev => {
-            if (!prev) return null;
-            // Remove 2 keys
-            let removedCount = 0;
-            const nextInv = prev.player.inventory.filter(i => {
-              if (i.type === Types.ItemType.KEY && removedCount < 2) {
-                removedCount++;
-                return false;
-              }
-              return true;
-            });
-            // Remove the gate entity
-            const nextEntities = prev.entities.filter(e => e.id !== targetGate.id);
-            return {
-              ...prev,
-              player: { ...prev.player, inventory: nextInv },
-              entities: nextEntities,
-              message: '出口已解锁！虚空在召唤...',
-              messageTimeout: 5
-            };
-          });
-        } else {
-          setGameState(prev => prev ? {
-            ...prev,
-            message: `此关口需要 2 把虚空钥匙才能开启。当前钥匙: ${keyCount}/2`,
-            messageTimeout: 5
-          } : null);
-        }
-        return;
-      }
-    }
-
-    // CHECK CHEST INTERACTION NEXT
-    const targetChest = newEntities.find(e => e.type === Types.EntityType.CHEST && Math.sqrt((e.x - clickX) ** 2 + (e.y - clickY) ** 2) < 0.8);
-    if (targetChest) {
-      const distToPlayer = Math.sqrt((targetChest.x - player.x) ** 2 + (targetChest.y - player.y) ** 2);
-      if (distToPlayer < 1.5) {
-        setGameState(prev => prev ? { ...prev, activeChestId: targetChest.id } : null);
-        if (targetChest.id === 'starter-chest') {
-          setGameState(prev => prev ? {
-            ...prev,
-            message: '提示：点击箱中物资拿取。注意匕首耐久度及生存状态，极致饥饿或脱水将损耗生命！',
-            messageTimeout: 8
-          } : null);
-        } else {
-          triggerAIEvent("我发现了一个补给箱，在这个地狱里，这代表着暂时的生存希望...");
-        }
-        return;
-      }
-    }
 
     if (gun) {
-      // GUN ATTACK - Requires ammo
       if ((gun.count || 0) <= 0) {
         setGameState(prev => prev ? { ...prev, message: '弹药耗尽，请点击弹夹重装', messageTimeout: 2 } : null);
         return;
@@ -664,82 +699,110 @@ const App: React.FC = () => {
         };
       });
 
-      // ADD BULLET TRAIL
-      // Spread trails slightly for effect or just direct line
-      bulletTrailsRef.current.push({
-        x1: player.x,
-        y1: player.y - 0.2, // Shoot from slightly higher/center
-        x2: clickX + (Math.random() - 0.5) * 0.1,
-        y2: clickY + (Math.random() - 0.5) * 0.1,
-        startTime: performance.now(),
-        duration: 150, // fast fade
-        color: '#22d3ee' // Cyan laser
-      });
-
-      newEntities = newEntities.map(e => {
-        if ((e.type === Types.EntityType.MONSTER || e.type === Types.EntityType.BOSS) && e.health! > 0) {
-          const dist = Math.sqrt((e.x - clickX) ** 2 + (e.y - clickY) ** 2);
-          // Boss has larger hit radius
-          const hitRadius = e.type === Types.EntityType.BOSS ? 1.2 : 0.8;
-          const hasLos = isLineOfSightClear(player.x, player.y, e.x, e.y, gameState.map);
-          if (dist < hitRadius && hasLos) {
-            spawnDamageNumber(e.x, e.y - 0.5, 40, '#fbbf24');
-            return { ...e, health: e.health! - 40, data: { ...e.data, hitFlash: 0.2, state: 'CHASING' } };
-          }
+      // Raycast along player.dir to find wall distance
+      let wallDist = 18;
+      for (let d = 0.2; d < 18; d += 0.15) {
+        const rx = Math.floor(player.x + fx * d);
+        const ry = Math.floor(player.y + fy * d);
+        if (ry < 0 || ry >= gameState.map.length || rx < 0 || rx >= gameState.map[0].length || gameState.map[ry][rx] === 1) {
+          wallDist = d;
+          break;
         }
-        return e;
+      }
+
+      // Find closest monster along the center crosshair ray
+      let hitTarget: Types.Entity | null = null;
+      let bestDist = wallDist;
+
+      for (const e of newEntities) {
+        if ((e.type !== Types.EntityType.MONSTER && e.type !== Types.EntityType.BOSS) || (e.health ?? 0) <= 0) continue;
+        const ex = e.x - player.x;
+        const ey = e.y - player.y;
+        const proj = ex * fx + ey * fy;
+        if (proj <= 0.1 || proj >= bestDist) continue;
+        const perp = Math.abs(ex * (-fy) + ey * fx);
+        const hitRadius = e.type === Types.EntityType.BOSS ? 0.85 : 0.55;
+        if (perp < hitRadius && isLineOfSightClear(player.x, player.y, e.x, e.y, gameState.map)) {
+          bestDist = proj;
+          hitTarget = e;
+        }
+      }
+
+      bulletTrailsRef.current.push({
+        x1: player.x + (-fy) * 0.12,
+        y1: player.y + fx * 0.12,
+        x2: player.x + fx * bestDist,
+        y2: player.y + fy * bestDist,
+        startTime: performance.now(),
+        duration: 150,
+        color: '#22d3ee'
       });
 
+      if (hitTarget) {
+        spawnDamageNumber(hitTarget.x, hitTarget.y, 40, '#fbbf24');
+        newEntities = newEntities.map(e =>
+          e.id === hitTarget!.id
+            ? { ...e, health: e.health! - 40, data: { ...e.data, hitFlash: 0.2, state: 'CHASING' } }
+            : e
+        );
+      }
     } else if (knife) {
-      // KNIFE ATTACK - Requires durability
       if ((knife.durability || 0) <= 0) {
         setGameState(prev => prev ? { ...prev, message: '匕首已损坏', messageTimeout: 2 } : null);
         return;
       }
 
-      const targetMonster = newEntities.find(e => (e.type === Types.EntityType.MONSTER || e.type === Types.EntityType.BOSS) && e.health! > 0 && Math.sqrt((e.x - clickX) ** 2 + (e.y - clickY) ** 2) < (e.type === Types.EntityType.BOSS ? 1.2 : 0.8));
-      if (targetMonster) {
-        const distToPlayer = Math.sqrt((targetMonster.x - player.x) ** 2 + (targetMonster.y - player.y) ** 2);
-        const hasLos = isLineOfSightClear(player.x, player.y, targetMonster.x, targetMonster.y, gameState.map);
-        if (distToPlayer < 2.0 && hasLos) {
-          // BOSS IMMUNITY LOGIC
-          if (targetMonster.type === Types.EntityType.BOSS && (targetMonster.health! > targetMonster.data.maxHealth! * 0.5)) {
-            setGameState(prev => prev ? { ...prev, message: '警告：装甲未破除！匕首无法造成伤害！请使用热武器！', messageTimeout: 2 } : null);
-            // No attack made flag set, effectively cancelling the attack cost? Or just cost durability but no damage?
-            // Let's consume durability to teach a lesson, but deal 0 damage.
-            attackMade = true;
-            setGameState(prev => {
-              if (!prev) return null;
-              let nextInv = prev.player.inventory.map(i => i.id === knife.id ? { ...i, durability: Math.max(0, i.durability! - 2) } : i);
-              return {
-                ...prev,
-                player: { ...prev.player, inventory: nextInv, actionState: 'ATTACK_KNIFE', actionTimer: 0.2 },
-                message: '警告：装甲未破除！匕首无法造成伤害！',
-                messageTimeout: 2
-              };
-            });
-            spawnDamageNumber(targetMonster.x, targetMonster.y - 0.5, 0, '#888888');
-          } else {
-            attackMade = true;
-            setGameState(prev => {
-              if (!prev) return null;
-              let nextInv = prev.player.inventory.map(i => i.id === knife.id ? { ...i, durability: Math.max(0, i.durability! - 2) } : i);
-              const updatedKnife = nextInv.find(i => i.id === knife.id);
-              if (updatedKnife && updatedKnife.durability! <= 0) {
-                nextInv = nextInv.filter(i => i.id !== knife.id);
-                if (prev.player.equippedLeftId === knife.id) prev.player.equippedLeftId = null;
-                if (prev.player.equippedRightId === knife.id) prev.player.equippedRightId = null;
-              }
-              return {
-                ...prev,
-                player: { ...prev.player, inventory: nextInv, actionState: 'ATTACK_KNIFE', actionTimer: 0.2 },
-                message: '近战格斗',
-                messageTimeout: 0.5
-              };
-            });
-            newEntities = newEntities.map(e => e.id === targetMonster.id ? { ...e, health: e.health! - 25, data: { ...e.data, hitFlash: 0.2, state: 'CHASING' } } : e);
-            spawnDamageNumber(targetMonster.x, targetMonster.y - 0.5, 25, '#ffffff');
+      // Find closest monster in front within melee range
+      let targetMonster: Types.Entity | undefined;
+      let minDist = 2.2;
+      for (const e of newEntities) {
+        if ((e.type !== Types.EntityType.MONSTER && e.type !== Types.EntityType.BOSS) || (e.health ?? 0) <= 0) continue;
+        const dx = e.x - player.x;
+        const dy = e.y - player.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < minDist) {
+          const dot = (dx * fx + dy * fy) / Math.max(0.001, dist);
+          if (dot > 0.6 && isLineOfSightClear(player.x, player.y, e.x, e.y, gameState.map)) {
+            minDist = dist;
+            targetMonster = e;
           }
+        }
+      }
+
+      if (targetMonster) {
+        if (targetMonster.type === Types.EntityType.BOSS && (targetMonster.health! > targetMonster.data.maxHealth! * 0.5)) {
+          attackMade = true;
+          setGameState(prev => {
+            if (!prev) return null;
+            const nextInv = prev.player.inventory.map(i => i.id === knife.id ? { ...i, durability: Math.max(0, i.durability! - 2) } : i);
+            return {
+              ...prev,
+              player: { ...prev.player, inventory: nextInv, actionState: 'ATTACK_KNIFE', actionTimer: 0.2 },
+              message: '警告：装甲未破除！匕首无法造成伤害！请使用热武器！',
+              messageTimeout: 2
+            };
+          });
+          spawnDamageNumber(targetMonster.x, targetMonster.y, 0, '#888888');
+        } else {
+          attackMade = true;
+          setGameState(prev => {
+            if (!prev) return null;
+            let nextInv = prev.player.inventory.map(i => i.id === knife.id ? { ...i, durability: Math.max(0, i.durability! - 2) } : i);
+            const updatedKnife = nextInv.find(i => i.id === knife.id);
+            if (updatedKnife && updatedKnife.durability! <= 0) {
+              nextInv = nextInv.filter(i => i.id !== knife.id);
+              if (prev.player.equippedLeftId === knife.id) prev.player.equippedLeftId = null;
+              if (prev.player.equippedRightId === knife.id) prev.player.equippedRightId = null;
+            }
+            return {
+              ...prev,
+              player: { ...prev.player, inventory: nextInv, actionState: 'ATTACK_KNIFE', actionTimer: 0.2 },
+              message: '近战格斗',
+              messageTimeout: 0.5
+            };
+          });
+          newEntities = newEntities.map(e => e.id === targetMonster!.id ? { ...e, health: e.health! - 25, data: { ...e.data, hitFlash: 0.2, state: 'CHASING' } } : e);
+          spawnDamageNumber(targetMonster.x, targetMonster.y, 25, '#ffffff');
         }
       }
     }
@@ -747,57 +810,7 @@ const App: React.FC = () => {
     if (attackMade) {
       setGameState(prev => prev ? { ...prev, entities: newEntities } : null);
     }
-  };
-
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    // Keep click logic for desktop testing, but mobile relies on touchEnd
-    handleInteraction(e.clientX, e.clientY);
-  };
-
-  const handleTouchStart = (e: React.TouchEvent) => {
-    e.preventDefault();
-    const t = e.touches[0];
-    touchStartRef.current = { x: t.clientX, y: t.clientY, time: performance.now() };
-    touchCurrentRef.current = { x: t.clientX, y: t.clientY };
-    isDraggingRef.current = false;
-
-    // Double tap check
-    if (performance.now() - lastTapTimeRef.current < 300) {
-      isTouchSprintingRef.current = true;
-    } else {
-      isTouchSprintingRef.current = false;
-    }
-    lastTapTimeRef.current = performance.now();
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    // Prevent scrolling
-    // e.preventDefault(); 
-    if (!touchStartRef.current) return;
-    const t = e.touches[0];
-    touchCurrentRef.current = { x: t.clientX, y: t.clientY };
-    const dist = Math.sqrt((t.clientX - touchStartRef.current.x) ** 2 + (t.clientY - touchStartRef.current.y) ** 2);
-    if (dist > 10) {
-      isDraggingRef.current = true;
-      // Calc vector
-      const dx = t.clientX - touchStartRef.current.x;
-      const dy = t.clientY - touchStartRef.current.y;
-      joystickVecRef.current = { x: dx, y: dy };
-    }
-  };
-
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (e.cancelable) e.preventDefault();
-    if (!isDraggingRef.current && touchStartRef.current) {
-      // It was a tap
-      handleInteraction(touchStartRef.current.x, touchStartRef.current.y);
-    }
-    touchStartRef.current = null;
-    touchCurrentRef.current = null;
-    isDraggingRef.current = false;
-    joystickVecRef.current = null;
-    isTouchSprintingRef.current = false;
-  };
+  }, [gameState]);
 
   const gameLoop = useCallback((time: number) => {
     const delta = Math.min((time - lastTimeRef.current) / 1000, 0.05);
@@ -871,38 +884,37 @@ const App: React.FC = () => {
 
       const speed = (player.sprinting ? 6.2 : 3.8) * delta;
 
-      let dx = 0, dy = 0;
-      // ... (omitting strict match to avoid block size issues, will match surrounding unique lines)
-      // KEYBOARD
-      if (keysRef.current['KeyW'] || keysRef.current['ArrowUp']) dy -= speed;
-      if (keysRef.current['KeyS'] || keysRef.current['ArrowDown']) dy += speed;
-      if (keysRef.current['KeyA'] || keysRef.current['ArrowLeft']) dx -= speed;
-      if (keysRef.current['KeyD'] || keysRef.current['ArrowRight']) dx += speed;
+      let moveForward = 0;
+      let moveRight = 0;
+      if (keysRef.current['KeyW'] || keysRef.current['ArrowUp']) moveForward += 1;
+      if (keysRef.current['KeyS'] || keysRef.current['ArrowDown']) moveForward -= 1;
+      if (keysRef.current['KeyA']) moveRight -= 1;
+      if (keysRef.current['KeyD']) moveRight += 1;
 
-      // TOUCH JOYSTICK
+      // Keyboard yaw turning fallback with ArrowLeft / ArrowRight
+      const turnSpeed = 2.4 * delta;
+      if (keysRef.current['ArrowLeft']) player.dir -= turnSpeed;
+      if (keysRef.current['ArrowRight']) player.dir += turnSpeed;
+
+      // TOUCH JOYSTICK (relative to camera facing)
       if (joystickVecRef.current) {
-        const vec = joystickVecRef.current;
-        const angle = Math.atan2(vec.y, vec.x);
-        // Normalize speed
-        dx = Math.cos(angle) * speed;
-        dy = Math.sin(angle) * speed;
+        moveRight += joystickVecRef.current.x;
+        moveForward -= joystickVecRef.current.y;
       }
 
-      if (dx !== 0 || dy !== 0) {
-        player.dir = Math.atan2(dy, dx);
-        if (Math.random() > 0.7) {
-          particlesRef.current.push({
-            id: nextParticleIdRef.current++,
-            x: player.x + (Math.random() - 0.5) * 0.2,
-            y: player.y + 0.3 + (Math.random() - 0.5) * 0.1,
-            vx: -dx * 0.5 + (Math.random() - 0.5) * 0.5,
-            vy: -dy * 0.5 + (Math.random() - 0.5) * 0.5,
-            life: 0.5 + Math.random() * 0.5,
-            maxLife: 1.0,
-            size: 2 + Math.random() * 4
-          });
-        }
+      const len = Math.sqrt(moveForward * moveForward + moveRight * moveRight);
+      if (len > 1) {
+        moveForward /= len;
+        moveRight /= len;
       }
+
+      const fx = Math.cos(player.dir);
+      const fy = Math.sin(player.dir);
+      const rx = -fy;
+      const ry = fx;
+
+      const dx = (fx * moveForward + rx * moveRight) * speed;
+      const dy = (fy * moveForward + ry * moveRight) * speed;
 
       const r = 0.2, bodyR = 0.45;
       const nx = player.x + dx, ny = player.y + dy;
@@ -1213,6 +1225,10 @@ const App: React.FC = () => {
     const down = (e: KeyboardEvent) => {
       keysRef.current[e.code] = true;
       if (e.code === 'KeyP' && screen === 'PLAYING') setGameState(s => s ? { ...s, isPaused: !s.isPaused } : null);
+      if ((e.code === 'Tab' || e.code === 'KeyI' || e.code === 'KeyB') && screen === 'PLAYING') {
+        e.preventDefault();
+        setShowInventory(prev => !prev);
+      }
       if (e.code === 'KeyF' && screen === 'PLAYING') setGameState(s => {
         if (!s) return null;
         const hasLight = s.player.inventory.some(i => i.type === Types.ItemType.FLASHLIGHT && (i.id === s.player.equippedLeftId || i.id === s.player.equippedRightId));
@@ -1225,358 +1241,6 @@ const App: React.FC = () => {
     return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
   }, [screen]);
 
-  const draw = useCallback(() => {
-    if (!gameState || !canvasRef.current || screen !== 'PLAYING') return;
-    const ctx = canvasRef.current.getContext('2d', { alpha: false })!;
-    const { player, map, entities } = gameState;
-    const s = Constants.CELL_SIZE;
-    const ww = window.innerWidth, wh = window.innerHeight;
-    canvasRef.current.width = ww; canvasRef.current.height = wh;
-
-    ctx.fillStyle = '#050308'; ctx.fillRect(0, 0, ww, wh);
-
-    ctx.save(); ctx.translate(ww / 2 - player.x * s, wh / 2 - player.y * s);
-
-    const rangeX = 14; const rangeY = 10; // Reduced range slightly for performance with images
-    const startX = Math.floor(player.x - rangeX);
-    const endX = Math.floor(player.x + rangeX);
-    const startY = Math.floor(player.y - rangeY);
-    const endY = Math.floor(player.y + rangeY);
-
-    // DRAW FLOOR
-    if (floorImgRef.current) {
-      for (let y = startY; y <= endY; y++) {
-        for (let x = startX; x <= endX; x++) {
-          if (y >= 0 && y < map.length && x >= 0 && x < map[0].length) {
-            ctx.drawImage(floorImgRef.current, x * s, y * s, s, s);
-          }
-        }
-      }
-    } else {
-      ctx.fillStyle = '#09090b'; ctx.fillRect(0, 0, ww, wh); // Fallback
-    }
-
-    // PREPARE RENDER LIST FOR Y-SORTING
-    interface RenderItem {
-      type: 'WALL' | 'ENTITY' | 'PLAYER' | 'PARTICLE' | 'DAMAGE_NUMBER' | 'EXIT';
-      y: number; // sort key (bottom of object)
-      draw: () => void;
-    }
-    const renderList: RenderItem[] = [];
-
-    // Add Walls
-    for (let y = startY; y <= endY; y++) {
-      for (let x = startX; x <= endX; x++) {
-        if (map[y]?.[x] === 1) {
-          renderList.push({
-            type: 'WALL',
-            y: (y + 1) * s, // Bottom of the wall block
-            draw: () => {
-              // Draw Wall Face (creates height)
-              if (wallFaceImgRef.current) ctx.drawImage(wallFaceImgRef.current, x * s, y * s - 10, s, s + 10);
-              else { ctx.fillStyle = '#444'; ctx.fillRect(x * s, y * s, s, s); }
-
-              // Draw Wall Top (shifted up)
-              if (wallTopImgRef.current) ctx.drawImage(wallTopImgRef.current, x * s, y * s - s, s, s);
-              else { ctx.fillStyle = '#222'; ctx.fillRect(x * s, y * s - s, s, s); }
-
-              // Shadow
-              ctx.fillStyle = 'rgba(0,0,0,0.5)';
-              ctx.fillRect(x * s, y * s + s - 5, s, 5);
-            }
-          });
-        }
-      }
-    }
-
-    // Add Damage Numbers
-    damageNumbersRef.current.forEach(dn => {
-      renderList.push({
-        type: 'DAMAGE_NUMBER',
-        y: dn.y * s + 100, // Always on top
-        draw: () => {
-          ctx.save();
-          ctx.globalAlpha = dn.life;
-          ctx.fillStyle = dn.color;
-          ctx.font = 'bold 24px monospace';
-          ctx.strokeStyle = 'black';
-          ctx.lineWidth = 3;
-          ctx.strokeText(`-${dn.value}`, dn.x * s, dn.y * s);
-          ctx.fillText(`-${dn.value}`, dn.x * s, dn.y * s);
-          ctx.restore();
-        }
-      });
-    });
-
-    // Add Exit (Always at the end of renderList for transparency/glow)
-    renderList.push({
-      type: 'EXIT',
-      y: gameState.exitY * s,
-      draw: () => {
-        const x = gameState.exitX * s;
-        const y = gameState.exitY * s;
-        const time = performance.now() * 0.002;
-        const pulse = Math.sin(time) * 10;
-        const float = Math.sin(time * 0.5) * 5;
-
-        ctx.save();
-        // 1. Massive Ground Glow
-        const groundGrad = ctx.createRadialGradient(x, y, 5, x, y, 70 + pulse);
-        groundGrad.addColorStop(0, 'rgba(0, 255, 255, 0.4)');
-        groundGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = groundGrad;
-        ctx.beginPath(); ctx.arc(x, y, 80 + pulse, 0, Math.PI * 2); ctx.fill();
-
-        // 2. Vertical Light Beam
-        const beamGrad = ctx.createLinearGradient(x - 20, y, x + 20, y);
-        beamGrad.addColorStop(0, 'rgba(0, 255, 255, 0)');
-        beamGrad.addColorStop(0.5, 'rgba(0, 255, 255, 0.2)');
-        beamGrad.addColorStop(1, 'rgba(0, 255, 255, 0)');
-        ctx.fillStyle = beamGrad;
-        ctx.fillRect(x - 20, y - 200, 40, 200);
-
-        // 3. Core Floating Orb
-        ctx.fillStyle = '#fff';
-        ctx.shadowBlur = 30;
-        ctx.shadowColor = '#0cf';
-        ctx.beginPath();
-        ctx.arc(x, y - 10 + float, 12 + Math.sin(time * 2) * 2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-    });
-
-    // Add Entities
-    entities.forEach(e => {
-      if (Math.abs(e.x - player.x) > rangeX || Math.abs(e.y - player.y) > rangeY) return;
-      if (!e.type || (e.type === Types.EntityType.MONSTER && e.health! <= 0) || (e.type === Types.EntityType.BOSS && e.health! <= 0)) return;
-
-      renderList.push({
-        type: 'ENTITY',
-        y: e.y * s,
-        draw: () => {
-          const cx = e.x * s;
-          const cy = e.y * s;
-          const isBoss = e.type === Types.EntityType.BOSS;
-          const isMonster = e.type === Types.EntityType.MONSTER;
-
-          if (e.type === Types.EntityType.CHEST) {
-            const size = 32;
-            const img = e.data.isOpen ? chestOpenImgRef.current : chestClosedImgRef.current;
-            if (img) {
-              ctx.drawImage(img, cx - size / 2, cy - size / 2 - 10, size, size);
-            } else {
-              ctx.fillStyle = e.data.isOpen ? '#3a2601' : '#a16207';
-              ctx.fillRect(cx - 14, cy - 14, 28, 28);
-            }
-          } else if (isMonster || isBoss) {
-            const size = isBoss ? 80 : 50; // Larger size for Boss
-
-            ctx.save();
-            ctx.translate(cx, cy);
-
-            // Hit Flash & Rage Effect
-            const isRage = isBoss && e.health! <= e.data.maxHealth! * 0.5;
-            if (e.data.hitFlash > 0) {
-              ctx.globalAlpha = 0.7;
-              ctx.fillStyle = '#ef4444';
-              ctx.beginPath(); ctx.arc(0, -15, size / 2, 0, Math.PI * 2); ctx.fill();
-              ctx.globalAlpha = 1.0;
-            }
-            if (isRage) {
-              ctx.filter = 'sepia(1) saturate(5) hue-rotate(-50deg)';
-            }
-
-            // Simple bounce animation
-            const bounce = Math.sin(performance.now() * 0.005 + e.x) * 3;
-            // Shake if hit
-            const shake = e.data.hitFlash > 0 ? (Math.random() - 0.5) * 5 : 0;
-
-            if (isBoss) {
-              // Try to draw Boss
-              if (bossImgRef.current) {
-                ctx.drawImage(bossImgRef.current, -size / 2 + shake, -size + bounce, size, size);
-              } else {
-                ctx.font = `${size}px serif`;
-                ctx.fillText('👁️', -size / 2, 0);
-              }
-              // Simple Boss HP Bar
-              const hpPct = e.health! / e.data.maxHealth!;
-              ctx.fillStyle = 'black';
-              ctx.fillRect(-40, -size - 20, 80, 8);
-              ctx.fillStyle = isRage ? '#ef4444' : '#fbbf24';
-              ctx.fillRect(-40, -size - 20, 80 * hpPct, 8);
-            } else {
-              if (monsterImgRef.current) {
-                ctx.drawImage(monsterImgRef.current, -size / 2 + shake, -size / 2 - 15 + bounce, size, size);
-              } else {
-                ctx.font = `${size}px serif`;
-                ctx.fillText('👹', -size / 3, 0);
-              }
-              // Monster HP Bar
-              ctx.fillStyle = 'red';
-              ctx.fillRect(-20, -size + 10, 40 * (e.health! / 75), 4);
-            }
-            ctx.restore();
-
-          } else if (e.type === Types.EntityType.EXIT_GATE) {
-            const size = 64;
-            const time = performance.now() * 0.003;
-            ctx.save();
-            ctx.translate(cx, cy);
-
-            // Energy Field
-            const grad = ctx.createRadialGradient(0, 0, 5, 0, 0, 40 + Math.sin(time) * 5);
-            if (e.data.isLocked) {
-              grad.addColorStop(0, 'rgba(239, 68, 68, 0.4)');
-              grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-              ctx.fillStyle = grad;
-              ctx.beginPath(); ctx.arc(0, 0, 50, 0, Math.PI * 2); ctx.fill();
-
-              ctx.font = '24px monospace';
-              ctx.fillStyle = '#fca5a5';
-              ctx.fillText('🔒 LOCKED', -40, -40);
-            } else {
-              grad.addColorStop(0, 'rgba(34, 211, 238, 0.4)');
-              grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-              ctx.fillStyle = grad;
-              ctx.beginPath(); ctx.arc(0, 0, 50, 0, Math.PI * 2); ctx.fill();
-
-              ctx.font = '24px monospace';
-              ctx.fillStyle = '#67e8f9';
-              ctx.fillText('🔓 OPEN', -30, -40);
-            }
-            ctx.restore();
-          }
-        }
-      });
-    });
-
-    // Add Player
-    renderList.push({
-      type: 'PLAYER',
-      y: player.y * s,
-      draw: () => {
-        const isMoving = !!(keysRef.current['KeyW'] || keysRef.current['KeyS'] || keysRef.current['KeyA'] || keysRef.current['KeyD'] || keysRef.current['ArrowUp'] || keysRef.current['ArrowDown'] || keysRef.current['ArrowLeft'] || keysRef.current['ArrowRight']);
-        const bob = isMoving ? Math.sin(performance.now() * 0.015) * 4 : Math.sin(performance.now() * 0.003) * 2;
-        const shake = isMoving ? Math.cos(performance.now() * 0.015) * 0.05 : 0;
-
-        if (playerImgRef.current) {
-          ctx.save();
-          ctx.translate(player.x * s, player.y * s + bob); // Position relative to world, camera translates context
-          ctx.rotate(shake);
-          const size = 54;
-
-          let sprite = playerImgRef.current;
-          if (player.actionState === 'ATTACK_KNIFE' && playerKnifeImgRef.current) sprite = playerKnifeImgRef.current;
-          if (player.actionState === 'ATTACK_GUN' && playerShootImgRef.current) sprite = playerShootImgRef.current;
-
-          ctx.drawImage(sprite, -size / 2, -size / 2 - 12, size, size);
-          ctx.restore();
-        } else {
-          ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(player.x * s, player.y * s, 12, 0, Math.PI * 2); ctx.fill();
-        }
-      }
-    });
-
-    // Add Particles
-    particlesRef.current.forEach(p => {
-      renderList.push({
-        type: 'PARTICLE',
-        y: p.y * s,
-        draw: () => {
-          const opacity = p.life / p.maxLife;
-          ctx.fillStyle = `rgba(150, 140, 130, ${opacity * 0.4})`;
-          ctx.beginPath();
-          ctx.arc(p.x * s, p.y * s, p.size, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      });
-    });
-
-    // SORT AND DRAW
-    renderList.sort((a, b) => a.y - b.y);
-    renderList.forEach(item => item.draw());
-
-    // DRAW BULLET TRAILS (On top of entities, glowing)
-    const now = performance.now();
-    ctx.save();
-    // Use lighter for additive blending (glow)
-    ctx.globalCompositeOperation = 'lighter';
-    bulletTrailsRef.current = bulletTrailsRef.current.filter(trail => {
-      const age = now - trail.startTime;
-      if (age > trail.duration) return false;
-
-      const progress = age / trail.duration;
-      const alpha = 1 - progress;
-
-      const startSx = trail.x1 * s;
-      const startSy = trail.y1 * s;
-      const endSx = trail.x2 * s;
-      const endSy = trail.y2 * s;
-
-      // Core beam
-      ctx.beginPath();
-      ctx.moveTo(startSx, startSy);
-      ctx.lineTo(endSx, endSy);
-      ctx.strokeStyle = `rgba(34, 211, 238, ${alpha})`;
-      ctx.lineWidth = 4 * (1 - progress);
-      ctx.stroke();
-
-      // Outer glow
-      ctx.beginPath();
-      ctx.moveTo(startSx, startSy);
-      ctx.lineTo(endSx, endSy);
-      ctx.strokeStyle = `rgba(100, 255, 255, ${alpha * 0.5})`;
-      ctx.lineWidth = 8 * (1 - progress);
-      ctx.stroke();
-
-      return true;
-    });
-    ctx.restore(); // Restore lighter composite
-
-    ctx.restore(); // RESTORE CAMERA TRANSFORM
-
-    // DYNAMIC VISION MASK
-    const visionCanvas = document.createElement('canvas');
-    visionCanvas.width = ww; visionCanvas.height = wh;
-    const vctx = visionCanvas.getContext('2d')!;
-
-    vctx.fillStyle = '#000'; vctx.fillRect(0, 0, ww, wh);
-    vctx.globalCompositeOperation = 'destination-out';
-
-    // Vision radius restored to 120 pixels (base) or 450 (flashlight)
-    const visionRadius = player.isFlashlightOn ? 450 : 120;
-    const grad = vctx.createRadialGradient(ww / 2, wh / 2, 0, ww / 2, wh / 2, visionRadius);
-    grad.addColorStop(0, 'rgba(255,255,255,1)');
-    grad.addColorStop(0.6, 'rgba(255,255,255,0.4)');
-    grad.addColorStop(1, 'rgba(255,255,255,0)');
-    vctx.fillStyle = grad;
-    vctx.fillRect(ww / 2 - visionRadius, wh / 2 - visionRadius, visionRadius * 2, visionRadius * 2);
-
-    ctx.drawImage(visionCanvas, 0, 0);
-
-    if (player.isFlashlightOn) {
-      ctx.globalAlpha = 0.04; ctx.fillStyle = '#fff9c4'; ctx.fillRect(0, 0, ww, wh); ctx.globalAlpha = 1.0;
-    }
-
-    // BOSS CHASE OVERLAY (Breathing Effect)
-    if (gameState.bossChaseActive) {
-      const time = performance.now() * 0.002;
-      const opacity = 0.15 + Math.sin(time) * 0.10; // Oscillate between 0.05 and 0.25
-      ctx.fillStyle = `rgba(0, 0, 0, ${opacity})`;
-      ctx.fillRect(0, 0, ww, wh);
-
-      // Optional: Red vignette edges
-      const grad = ctx.createRadialGradient(ww / 2, wh / 2, wh / 2, ww / 2, wh / 2, wh);
-      grad.addColorStop(0, 'rgba(50, 0, 0, 0)');
-      grad.addColorStop(1, `rgba(80, 0, 0, ${opacity * 1.5})`);
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, ww, wh);
-    }
-  }, [gameState, screen]);
-
-  useEffect(() => { draw(); }, [draw]);
 
   const onDragStart = (id: string) => setGameState(s => s ? { ...s, draggingItemId: id } : null);
   const onDrop = (target: 'inv' | 'left' | 'right' | 'consume' | 'chest') => {
@@ -1823,13 +1487,19 @@ const App: React.FC = () => {
 
   return (
     <div className="relative w-screen h-screen bg-black text-zinc-200 font-mono overflow-hidden select-none">
-      <canvas
-        ref={canvasRef}
-        onClick={handleCanvasClick}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        className="absolute inset-0 block w-full h-full cursor-crosshair touch-none"
+      <Game3DView
+        gameState={gameState}
+        bulletTrailsRef={bulletTrailsRef}
+        damageNumbersRef={damageNumbersRef}
+        pitchRef={pitchRef}
+        isPointerLocked={isPointerLocked}
+        onPointerLockChange={setIsPointerLocked}
+        onLookDelta={handleLookDelta}
+        onFirstPersonAction={() => handleFirstPersonAction(false)}
+        onTouchMoveJoystick={(vec, sprinting) => {
+          joystickVecRef.current = vec;
+          isTouchSprintingRef.current = sprinting;
+        }}
       />
 
       {/* HIT FLASH OVERLAY */}
